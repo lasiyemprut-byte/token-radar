@@ -1,4 +1,4 @@
-// Token Radar's dashboard, model radar-2. It reads window.RADAR (written beside dashboard/ by
+// Token Radar's dashboard, model radar-3. It reads window.RADAR (written beside dashboard/ by
 // main.ts) and renders the ranked board, a filterable table, a per-protocol detail dialog with
 // the model's own inputs and the protocol's farm plan, and the category-multiple table the model
 // is built on. No network: every byte it shows is in data.js.
@@ -48,6 +48,36 @@
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var capped = Math.min(Math.max(age, 0), model.maturity_days);
     return model.maturity_floor + (Math.log(1 + capped) / Math.log(1 + model.maturity_days)) * model.maturity_range;
+  }
+
+  // The signal behind a row: the same derivation lib/confidence.ts scores in main.ts, so the
+  // page's caution step and the board's match. 0.5 completeness, 0.3 log TVL depth from the $5M
+  // floor to $1B, 0.2 growth trust; a row under 0.6 is thin and its farm plan says so.
+  function confidenceOf(p) {
+    var gaps = [];
+    var complete = 0;
+    if (p.change_7d !== null && p.change_7d !== undefined) complete += 1; else gaps.push('no seven-day change');
+    if (p.age_days !== null && p.age_days !== undefined) complete += 1; else gaps.push('no listing date');
+    if (p.category) complete += 1; else gaps.push('no category');
+    if (p.chains && p.chains.length > 0) complete += 1; else gaps.push('no chain');
+    var completeness = complete / 4;
+    var depth = Math.min(1, Math.max(0, (Math.log(p.tvl_usd) / Math.LN10 - Math.log(5e6) / Math.LN10) / (Math.log(1e9) / Math.LN10 - Math.log(5e6) / Math.LN10)));
+    var growthTrust = 0.5;
+    if (p.change_7d !== null && p.change_7d !== undefined) {
+      growthTrust = (p.change_7d <= -60 || p.change_7d >= 120) ? 0 : 1;
+      if (growthTrust === 0) gaps.push('growth at the clamp edge');
+    }
+    var score = Math.round((0.5 * completeness + 0.3 * depth + 0.2 * growthTrust) * 100) / 100;
+    return { score: score, gaps: gaps };
+  }
+  function confidenceLabel(score) {
+    if (score >= 0.8) return 'strong';
+    if (score >= 0.6) return 'fair';
+    return 'thin';
+  }
+  function cautionText(gaps) {
+    var missing = gaps.length === 1 ? gaps[0] : gaps.slice(0, -1).join(', ') + ' and ' + gaps[gaps.length - 1];
+    return "Before committing capital, check the protocol's own docs and points page: the snapshot records " + missing + ", so this row's value rests on thinner evidence than the board's best rows.";
   }
 
   function el(tag, attrs) {
@@ -125,7 +155,7 @@
     var chain = chainOf(p);
     var capital = capitalFor(p);
     var hold = holdDaysFor(p.age_days);
-    return [
+    var steps = [
       { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
       { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
       { text: secondActionFor(p, capital, chain), cost: 'about $' + (capital >= 150 ? 6 : 3) + ' of gas', time: '10 minutes' },
@@ -134,7 +164,10 @@
       { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
       { text: "Write the wallet, the dates and every transaction in a farm log, and watch the protocol's own announcements for its snapshot and launch dates.", cost: 'nothing but the log', time: '5 minutes a week' },
       { text: 'After the snapshot window, unwind the position gradually and keep a small part open until the token actually launches or the program ends.', cost: 'about $3 of gas to unwind', time: '15 minutes' }
-    ].map(stepText);
+    ];
+    var conf = confidenceOf(p);
+    if (conf.score < 0.6) steps.splice(steps.length - 1, 0, { text: cautionText(conf.gaps), cost: 'no fee to check', time: '10 minutes' });
+    return steps.map(stepText);
   }
 
   function readHash() {
@@ -183,6 +216,7 @@
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
+      else if (key === 'confidence') { av = a.confidence; bv = b.confidence; }
       else if (key === 'rank') { av = a.rank; bv = b.rank; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
@@ -295,6 +329,7 @@
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
         )),
+        el('td', { class: 'num', text: Math.round(r.confidence * 100) + '% ' + confidenceLabel(r.confidence) }),
         el('td', null, el('span', { class: 'status', text: 'no token' }))
       );
       tbody.appendChild(tr);
@@ -310,6 +345,7 @@
             sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
             sortHeader('implied', 'Implied value'),
+            sortHeader('confidence', 'Signal'),
             el('th', { scope: 'col', text: 'Token' })
           )),
           tbody
@@ -351,6 +387,7 @@
         'implied = round( tvl_usd x category_multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + ln(1 + min(age_days, ' + m.maturity_days + ')) / ln(' + (m.maturity_days + 1) + ') x ' + m.maturity_range + ') )'
       ),
       el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. A category multiple is the median market-cap/TVL of the live-token protocols in that same category in this snapshot; a category with fewer than ' + m.min_live_comps + ' live tokens uses the global median of ' + fmtMult(DATA.global_multiple) + '. Multiples are clamped to ' + m.multiple_floor + '–' + m.multiple_cap + '.' }),
+      el('p', { class: 'sub', text: 'Each row also carries a signal confidence from 0 to 1: how complete its figures are, how deep its TVL is, and whether its weekly move sits inside the clamp. A row under 0.6 is thin, and its farm plan gains one caution step naming the figures that are missing.' }),
       el('table', { class: 'mult-table' },
         el('caption', { class: 'sub', text: 'Category multiples, from this snapshot\'s live-token protocols' }),
         el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', class: 'num', text: 'Multiple' }), el('th', { scope: 'col', class: 'num', text: 'Live comps' }))),
@@ -394,6 +431,7 @@
         el('div', null, el('span', { text: 'Category multiple' }), el('b', { class: 'num', text: fmtMult(row.category_multiple) + (comps ? ' (' + comps + ' live comps)' : ' (global median)') })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: fmtMult(growthMultOf(row, DATA.model)) })),
         el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: fmtMult(maturityMultOf(row, DATA.model)) })),
+        el('div', null, el('span', { text: 'Signal confidence' }), el('b', { class: 'num', text: Math.round(row.confidence * 100) + '% ' + confidenceLabel(row.confidence) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. This page recomputes the row from the snapshot figures as ' + fmtUsd(recomputed) + '; board.json carries ' + fmtUsd(row.implied_value_usd) + (recomputed === row.implied_value_usd ? ', the same number.' : '.') + ' This is an estimate, not a price, and the protocol records no token: it may never issue one.' })

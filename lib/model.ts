@@ -1,4 +1,4 @@
-// Token Radar's model, version radar-2: one snapshot of the protocol universe in, one ranked
+// Token Radar's model, version radar-3: one snapshot of the protocol universe in, one ranked
 // board out.
 //
 // The board ranks every protocol on the snapshot's watchlist, plus every other pre-token protocol
@@ -29,7 +29,12 @@
 // records no listing date the model uses 180 days, a conservative stand-in that is stated, not
 // hidden.
 //
-// No protocol name is ever special-cased: the same function scores every row.
+// No protocol name is ever special-cased: the same function scores every row. Each row also
+// carries a signal confidence (lib/confidence.ts): how much its own figures support the value,
+// and a thin row's farm plan names the figures that are missing instead of hiding it.
+
+import { CONFIDENCE_THIN_BELOW, cautionText, confidenceFor } from './confidence.ts';
+import type { SignalConfidence } from './confidence.ts';
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -82,7 +87,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -117,6 +122,7 @@ export interface BoardRow {
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
+    confidence: number;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -139,6 +145,7 @@ export interface RadarRow {
   watchlist: boolean;
   growth_multiplier: number;
   maturity_multiplier: number;
+  confidence: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -317,7 +324,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
 
   const scored = [...chosen.values()].map((p) => {
     const { implied, multiple, liveComps, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, model, table);
-    return { p, implied, multiple, liveComps, growthPct, growthMult, maturityMult, age };
+    const conf = confidenceFor(p.tvl_usd, p.change_7d, age, p.category, p.chains);
+    return { p, implied, multiple, liveComps, growthPct, growthMult, maturityMult, age, conf };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -342,9 +350,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       growth_pct: s.growthPct,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
+      confidence: s.conf.score,
       age_days: s.age,
     },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
+    farm_steps: farmSteps(s.p, s.age, s.conf).map(stepText),
   }));
 }
 
@@ -416,11 +425,11 @@ function secondActionFor(p: SnapshotProtocol, capital: number, chain: string): s
  * from the protocol's own record (category, chains, TVL, age), never from a hand-written list of
  * names. Two of the steps are category-specific so the plan fits what the protocol actually does.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, conf?: SignalConfidence): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  return [
+  const steps: FarmStep[] = [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
       cost: 'under $3 of gas for the first transaction',
@@ -462,6 +471,12 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '15 minutes',
     },
   ];
+  // A thin signal gets one caution step before the exit, naming the missing figures: the
+  // reader checks the protocol's own pages before committing capital to a weakly evidenced row.
+  if (conf !== undefined && conf.score < CONFIDENCE_THIN_BELOW) {
+    steps.splice(steps.length - 1, 0, { text: cautionText(conf.gaps), cost: 'no fee to check', time: '10 minutes' });
+  }
+  return steps;
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
@@ -502,6 +517,7 @@ export function radarRow(row: BoardRow, table: { byCategory: Record<string, Cate
     watchlist: false,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    confidence: row.model.confidence,
   };
 }
 
